@@ -99,9 +99,10 @@ apiClient.interceptors.response.use(
   (error) => {
     const data = error.response?.data;
     const status = error.response?.status as number | undefined;
+    const serverMessage = data?.error ?? data?.message;
     const message =
-      data?.error ||
-      data?.message ||
+      (typeof serverMessage === "string" && serverMessage) ||
+      (typeof serverMessage?.message === "string" && serverMessage.message) ||
       (error.code === "ECONNABORTED"
         ? "Request timed out while loading cricket data."
         : error.message) ||
