@@ -4,14 +4,14 @@ import { Activity, CirclePause, CirclePlay, Clock3, FileText, RotateCcw, Square,
 import { useAdminAuth } from "./AdminAuth";
 import { adminFetch, formatAdminDate } from "./adminApi";
 
-type JobType = "competition_discovery" | "season_discovery" | "team_discovery" | "competition_import" | "season_import" | "match_import" | "scorecard_import" | "player_import" | "team_import" | "commentary_import" | "ball_by_ball_import" | "complete_season_import" | "complete_competition_import";
+type JobType = "competition_discovery" | "season_discovery" | "team_discovery" | "competition_import" | "season_import" | "match_import" | "scorecard_import" | "player_import" | "team_import" | "squad_import" | "commentary_import" | "ball_by_ball_import" | "complete_season_import" | "complete_competition_import";
 interface ImportJob { id: string; job_type: JobType; entity_type: string; status: string; total_records: number; processed_records: number; successful_records: number; failed_records: number; skipped_records: number; progress_percentage: number; current_record: string | null; current_operation: string | null; current_endpoint: string | null; started_at: string | null; heartbeat_at: string | null; completed_at: string | null; error_summary: string | null; created_at: string; }
 interface JobList { jobs: ImportJob[] }
 interface WorkerHealth { available: boolean; workers: Array<{ worker_id: string; current_job_id: string | null; heartbeat_at: string; healthy: boolean }> }
 const labels: Record<JobType, string> = {
   competition_discovery: "Discover competitions", season_discovery: "Discover historical competitions by year", team_discovery: "Discover teams", competition_import: "Import competition",
   season_import: "Import season matches", match_import: "Import match details", scorecard_import: "Import scorecards",
-  player_import: "Import player profiles", team_import: "Import team profiles", commentary_import: "Import commentary",
+  player_import: "Import player profiles", team_import: "Import team profiles", squad_import: "Import match squads", commentary_import: "Import commentary",
   ball_by_ball_import: "Import ball by ball", complete_season_import: "Complete season (matches + scorecards)",
   complete_competition_import: "Complete competition (matches + scorecards)",
 };
@@ -40,7 +40,7 @@ export function AdminImportPage() {
       if (["competition_discovery", "team_discovery"].includes(jobType)) config.providerType = providerType;
       if (jobType === "season_discovery") config.year = Number(year);
       if (["competition_import", "season_import", "complete_season_import", "complete_competition_import"].includes(jobType)) config.seriesId = seriesId.trim();
-      if (["match_import", "scorecard_import", "commentary_import", "ball_by_ball_import"].includes(jobType)) config.matchIds = parsedIds;
+      if (["match_import", "scorecard_import", "squad_import", "commentary_import", "ball_by_ball_import"].includes(jobType)) config.matchIds = parsedIds;
       if (jobType === "player_import") config.playerIds = parsedIds;
       if (jobType === "team_import") config.teamIds = parsedIds;
       if (["complete_season_import", "complete_competition_import"].includes(jobType)) config.modules = includeScorecards ? ["matches", "scorecards"] : ["matches"];
@@ -68,7 +68,7 @@ export function AdminImportPage() {
         {jobType === "season_discovery" && <label className="text-xs font-medium text-slate-600">Archive year<input value={year} onChange={(event) => setYear(event.target.value)} type="number" min="1900" max="2100" className="mt-1 h-10 w-full rounded-lg border border-slate-200 px-3 text-sm text-slate-800" /></label>}
         {["competition_import", "season_import", "complete_season_import", "complete_competition_import"].includes(jobType) && <label className="text-xs font-medium text-slate-600">Provider series ID<input value={seriesId} onChange={(event) => setSeriesId(event.target.value)} inputMode="numeric" placeholder="e.g. 7572" className="mt-1 h-10 w-full rounded-lg border border-slate-200 px-3 text-sm text-slate-800" /></label>}
         {["complete_season_import", "complete_competition_import"].includes(jobType) && <label className="mt-5 flex items-center gap-2 text-sm text-slate-700"><input type="checkbox" checked={includeScorecards} onChange={(event) => setIncludeScorecards(event.target.checked)} className="size-4 accent-sky-600" />Import scorecards</label>}
-        {["match_import", "scorecard_import", "commentary_import", "ball_by_ball_import", "player_import", "team_import"].includes(jobType) && <label className="text-xs font-medium text-slate-600 md:col-span-2">Provider IDs<input value={ids} onChange={(event) => setIds(event.target.value)} placeholder="One or more IDs, separated by commas" className="mt-1 h-10 w-full rounded-lg border border-slate-200 px-3 text-sm text-slate-800" /></label>}
+        {["match_import", "scorecard_import", "squad_import", "commentary_import", "ball_by_ball_import", "player_import", "team_import"].includes(jobType) && <label className="text-xs font-medium text-slate-600 md:col-span-2">Provider IDs<input value={ids} onChange={(event) => setIds(event.target.value)} placeholder="One or more IDs, separated by commas" className="mt-1 h-10 w-full rounded-lg border border-slate-200 px-3 text-sm text-slate-800" /></label>}
       </div>
       <div className="mt-4 flex flex-wrap items-center gap-3"><button disabled={!workerOnline || createJob.isPending} onClick={() => createJob.mutate()} className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#0373B7] px-4 text-sm font-semibold text-white hover:bg-[#05659f] disabled:cursor-not-allowed disabled:opacity-50"><Workflow className="size-4" />{createJob.isPending ? "Queueing…" : "Queue import"}</button><button onClick={() => { void queryClient.invalidateQueries({ queryKey: ["admin", "import-jobs"] }); void health.refetch(); }} className="h-10 rounded-lg border border-slate-200 px-3 text-sm text-slate-600">Refresh</button></div>
       {actionError && <p role="alert" className="mt-3 rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">{actionError}</p>}

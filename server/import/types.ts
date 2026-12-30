@@ -8,6 +8,7 @@ export type ImportJobType =
   | "scorecard_import"
   | "player_import"
   | "team_import"
+  | "squad_import"
   | "commentary_import"
   | "ball_by_ball_import"
   | "complete_season_import"

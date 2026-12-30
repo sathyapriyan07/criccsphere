@@ -7,7 +7,7 @@ import { getEndpointDiagnosticsReport } from "../endpointRegistry.js";
 const router = Router();
 const jobTypes = [
   "competition_discovery", "season_discovery", "team_discovery", "competition_import", "season_import", "match_import",
-  "scorecard_import", "player_import", "team_import", "commentary_import", "ball_by_ball_import",
+  "scorecard_import", "player_import", "team_import", "squad_import", "commentary_import", "ball_by_ball_import",
   "complete_season_import", "complete_competition_import",
 ] as const;
 const idList = z.array(z.union([z.string(), z.number()]).transform(String).pipe(z.string().regex(/^\d{1,12}$/))).max(1000).optional();
@@ -142,9 +142,10 @@ function entityFor(jobType: typeof jobTypes[number]) {
 
 function validateConfig(jobType: typeof jobTypes[number], config: z.infer<typeof configSchema>): string | null {
   if (["season_import", "complete_season_import", "complete_competition_import", "competition_import"].includes(jobType) && !config.competitionId && !config.seasonId && !config.seriesId) return "A competitionId, seasonId, or provider seriesId is required.";
-  if (["match_import", "scorecard_import", "commentary_import", "ball_by_ball_import"].includes(jobType) && !config.matchIds?.length) return "At least one provider match ID is required.";
+  if (["match_import", "scorecard_import", "squad_import", "commentary_import", "ball_by_ball_import"].includes(jobType) && !config.matchIds?.length) return "At least one provider match ID is required.";
   if (jobType === "player_import" && !config.playerIds?.length) return "At least one provider player ID is required.";
   if (jobType === "team_import" && !config.teamIds?.length) return "At least one provider team ID is required.";
+  if (["complete_season_import", "complete_competition_import"].includes(jobType) && config.modules?.some((module) => !["matches", "scorecards"].includes(module))) return "Complete imports currently support matches and scorecards only.";
   if (jobType === "season_discovery" && !config.year) return "A year is required for historical season discovery.";
   return null;
 }

@@ -67,14 +67,14 @@ async function putPlayer(player: Row): Promise<string | null> {
   if (!id || !name) return null;
   const row = await upsert("players", {
     provider: PROVIDER, provider_id: id, name,
-    full_name: str(player.full_name) || name,
-    short_name: str(player.short_name) || null,
-    image_url: str(player.image) || null,
-    date_of_birth: str(player.date_of_birth) || null,
-    batting_style: str(player.batting_style) || null,
-    bowling_style: str(player.bowling_style) || null,
-    playing_role: str(player.role) || null,
-    biography: str(player.biography || player.bio) || null,
+    ...(str(player.full_name) ? { full_name: str(player.full_name) } : {}),
+    ...(str(player.short_name) ? { short_name: str(player.short_name) } : {}),
+    ...(str(player.image) ? { image_url: str(player.image) } : {}),
+    ...(str(player.date_of_birth) ? { date_of_birth: str(player.date_of_birth) } : {}),
+    ...(str(player.batting_style) ? { batting_style: str(player.batting_style) } : {}),
+    ...(str(player.bowling_style) ? { bowling_style: str(player.bowling_style) } : {}),
+    ...(str(player.role) ? { playing_role: str(player.role) } : {}),
+    ...(str(player.biography || player.bio) ? { biography: str(player.biography || player.bio) } : {}),
     updated_at: new Date().toISOString(),
   }, "provider,provider_id");
   return row.id;
@@ -217,11 +217,11 @@ export async function discoverJob(jobId: string, jobType: ImportJobType, config:
     ids = matches.map((match) => str(match.id));
     await recordDiscovered(jobId, entity, ids, endpoint);
     await saveRaw("series_matches", seriesId, raw);
-  } else if (jobType === "match_import" || jobType === "scorecard_import" || jobType === "commentary_import" || jobType === "ball_by_ball_import") {
+  } else if (jobType === "match_import" || jobType === "scorecard_import" || jobType === "squad_import" || jobType === "commentary_import" || jobType === "ball_by_ball_import") {
     entity = "match";
     ids = normalizeIds(config.matchIds);
     if (!ids.length) throw new Error("At least one match ID is required.");
-    endpoint = jobType === "scorecard_import" ? "/matches/scorecard" : jobType === "commentary_import" ? "/matches/commentary" : jobType === "ball_by_ball_import" ? "/matches/ball-by-ball" : "/matches/details";
+    endpoint = jobType === "scorecard_import" ? "/matches/scorecard" : jobType === "squad_import" ? "/matches/squads" : jobType === "commentary_import" ? "/matches/commentary" : jobType === "ball_by_ball_import" ? "/matches/ball-by-ball" : "/matches/details";
   } else if (jobType === "player_import") {
     entity = "player"; endpoint = "/players/details"; ids = normalizeIds(config.playerIds);
     if (!ids.length) throw new Error("At least one player ID is required.");
@@ -236,7 +236,7 @@ export async function discoverJob(jobId: string, jobType: ImportJobType, config:
   } else {
     throw new Error(`Unsupported import job type: ${jobType}`);
   }
-  if (["match_import", "scorecard_import", "commentary_import", "ball_by_ball_import", "player_import", "team_import", "competition_import"].includes(jobType)) {
+  if (["match_import", "scorecard_import", "squad_import", "commentary_import", "ball_by_ball_import", "player_import", "team_import", "competition_import"].includes(jobType)) {
     await recordDiscovered(jobId, entity, ids, endpoint);
   }
   const { count, error: countError } = await db.from("import_job_items").select("id", { count: "exact", head: true }).eq("job_id", jobId);
@@ -274,6 +274,10 @@ export async function processImportItem(context: JobContext): Promise<"succeeded
   }
   if (jobType === "scorecard_import") {
     await importScorecard(item.external_id);
+    return "succeeded";
+  }
+  if (jobType === "squad_import") {
+    await importMatchSquads(item.external_id);
     return "succeeded";
   }
   if (jobType === "player_import") {
@@ -376,9 +380,13 @@ async function ensureMatch(providerId: string): Promise<string> {
 async function ensurePlayer(providerPlayer: Row): Promise<string | null> {
   const id = str(providerPlayer.id);
   if (!id) return null;
-  const { data, error } = await requiredDb().from("players").select("id").eq("provider", PROVIDER).eq("provider_id", id).maybeSingle();
+  const { data, error } = await requiredDb().from("players").select("id,name").eq("provider", PROVIDER).eq("provider_id", id).maybeSingle();
   if (error) throw new Error(`Could not resolve player: ${error.message}`);
-  return data?.id || await putPlayer(providerPlayer);
+  if (data?.id) {
+    if (data.name.startsWith("Player ") && str(providerPlayer.name) && !str(providerPlayer.name).startsWith("Player ")) await putPlayer(providerPlayer);
+    return data.id;
+  }
+  return putPlayer(providerPlayer);
 }
 
 async function importScorecard(providerId: string) {
@@ -424,6 +432,35 @@ async function importScorecard(providerId: string) {
       const { error } = await requiredDb().from("bowling_scorecards").upsert(bowlingRows, { onConflict: "provider,provider_id" });
       if (error) throw new Error(`Could not save bowling scorecard: ${error.message}`);
     }
+    const battingEntries = arr(inning.batting);
+    const bowlingEntries = arr(inning.bowling);
+    const performanceRows: Row[] = [];
+    for (const batting of battingEntries) {
+      const player = obj(batting.player); const playerId = await ensurePlayer(player);
+      if (!playerId) continue;
+      const bowling = bowlingEntries.find((entry) => str(obj(entry.player).id) === str(player.id));
+      performanceRows.push({
+        player_id: playerId, match_id: matchId, batting_innings: num(inning.innings_id) || index + 1,
+        team_id: battingTeamId, batting_runs: num(batting.runs), batting_balls: num(batting.balls),
+        batting_fours: num(batting.fours), batting_sixes: num(batting.sixes), batting_strike_rate: num(batting.strike_rate),
+        dismissal: str(obj(batting.dismissal).text) || null,
+        bowling_overs: bowling ? num(bowling.overs) : null, bowling_maidens: bowling ? num(bowling.maidens) : null,
+        bowling_runs: bowling ? num(bowling.runs) : null, bowling_wickets: bowling ? num(bowling.wickets) : null,
+        bowling_economy: bowling ? num(bowling.economy) : null, source_updated_at: date(inning.updated_at), updated_at: new Date().toISOString(),
+      });
+    }
+    for (const bowling of bowlingEntries) {
+      const player = obj(bowling.player); const playerId = await ensurePlayer(player);
+      if (!playerId || performanceRows.some((row) => row.player_id === playerId)) continue;
+      performanceRows.push({ player_id: playerId, match_id: matchId, batting_innings: num(inning.innings_id) || index + 1,
+        batting_runs: null, batting_balls: null, bowling_overs: num(bowling.overs), bowling_maidens: num(bowling.maidens),
+        bowling_runs: num(bowling.runs), bowling_wickets: num(bowling.wickets), bowling_economy: num(bowling.economy),
+        source_updated_at: date(inning.updated_at), updated_at: new Date().toISOString() });
+    }
+    if (performanceRows.length) {
+      const { error } = await requiredDb().from("player_match_statistics").upsert(performanceRows, { onConflict: "player_id,match_id,batting_innings" });
+      if (error) throw new Error(`Could not save player match performances: ${error.message}`);
+    }
     const extrasRow = { innings_id: inningsRow.id, byes: num(extras.byes), leg_byes: num(extras.leg_byes), wides: num(extras.wides), no_balls: num(extras.no_balls), penalty: num(extras.penalty), total: num(extras.total) };
     const { error: extrasError } = await requiredDb().from("match_extras").upsert(extrasRow, { onConflict: "innings_id" });
     if (extrasError) throw new Error(`Could not save innings extras: ${extrasError.message}`);
@@ -451,13 +488,37 @@ async function importScorecard(providerId: string) {
   await saveRaw("scorecard", providerId, raw);
 }
 
+async function importMatchSquads(providerId: string) {
+  const raw = await fetchCricbuzz<Row>("/matches/squads", { match: providerId });
+  const matchId = await ensureMatch(providerId);
+  const rows: Row[] = [];
+  for (const team of [obj(raw.team1), obj(raw.team2)]) {
+    const teamId = await putTeam(team);
+    if (!teamId) continue;
+    for (const [field, isPlayingXi] of [["playing_xi", true], ["bench", false]] as const) {
+      for (const player of arr(team[field])) {
+        const playerId = await ensurePlayer(player);
+        if (!playerId) continue;
+        rows.push({ provider: PROVIDER, provider_id: `${providerId}:${str(team.id)}:${str(player.id)}`,
+          match_id: matchId, team_id: teamId, player_id: playerId, squad_role: str(player.role) || null,
+          is_playing_xi: isPlayingXi, source_updated_at: new Date().toISOString() });
+      }
+    }
+  }
+  if (rows.length) {
+    const { error } = await requiredDb().from("match_squads").upsert(rows, { onConflict: "match_id,team_id,player_id" });
+    if (error) throw new Error(`Could not save match squads: ${error.message}`);
+  }
+  await saveRaw("match_squads", providerId, raw);
+}
+
 export async function setJobProgress(jobId: string, fields: Row) {
   const { error } = await requiredDb().from("import_jobs").update({ ...fields, updated_at: new Date().toISOString() }).eq("id", jobId);
   if (error) throw new Error(`Could not persist import progress: ${error.message}`);
 }
 
 export async function getRunnableItems(jobId: string): Promise<ImportItem[]> {
-  const { data, error } = await requiredDb().from("import_job_items").select("id,entity_type,external_id,status,attempts").eq("job_id", jobId).in("status", ["pending", "failed"]).lt("attempts", 4).order("created_at").limit(1000);
+  const { data, error } = await requiredDb().from("import_job_items").select("id,entity_type,external_id,status,attempts,provider_endpoint").eq("job_id", jobId).in("status", ["pending", "failed"]).lt("attempts", 4).order("created_at").limit(1000);
   if (error) throw new Error(`Could not read import items: ${error.message}`);
   return (data || []) as ImportItem[];
 }
