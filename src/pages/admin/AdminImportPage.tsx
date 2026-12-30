@@ -8,6 +8,7 @@ type JobType = "competition_discovery" | "season_discovery" | "team_discovery" |
 interface ImportJob { id: string; job_type: JobType; entity_type: string; status: string; total_records: number; processed_records: number; successful_records: number; failed_records: number; skipped_records: number; progress_percentage: number; current_record: string | null; current_operation: string | null; current_endpoint: string | null; started_at: string | null; heartbeat_at: string | null; completed_at: string | null; error_summary: string | null; created_at: string; }
 interface JobList { jobs: ImportJob[] }
 interface WorkerHealth { available: boolean; workers: Array<{ worker_id: string; current_job_id: string | null; heartbeat_at: string; healthy: boolean }> }
+interface ImportSearchResults { players: Array<{ id: string; name: string; role?: string | null }>; teams: Array<{ id: string; name: string; shortName?: string }>; series: Array<{ id: string; name: string }>; matches: Array<{ id: string; description?: string; team1: { name: string }; team2: { name: string }; seriesName?: string }> }
 const labels: Record<JobType, string> = {
   competition_discovery: "Discover competitions", season_discovery: "Discover historical competitions by year", team_discovery: "Discover teams", competition_import: "Import competition",
   season_import: "Import season matches", match_import: "Import match details", scorecard_import: "Import scorecards",
@@ -24,6 +25,7 @@ export function AdminImportPage() {
   const [jobType, setJobType] = useState<JobType>("competition_discovery");
   const [providerType, setProviderType] = useState("all");
   const [ids, setIds] = useState("");
+  const [searchTerm, setSearchTerm] = useState("");
   const [seriesId, setSeriesId] = useState("");
   const [year, setYear] = useState(String(new Date().getFullYear()));
   const [includeScorecards, setIncludeScorecards] = useState(true);
@@ -33,6 +35,19 @@ export function AdminImportPage() {
   const jobs = useQuery({ queryKey: ["admin", "import-jobs"], queryFn: () => adminFetch<JobList>("/import/jobs?limit=50", token), refetchInterval: 3000 });
   const workerOnline = Boolean(health.data?.available);
   const parsedIds = useMemo(() => ids.split(/[\s,;]+/).map((id) => id.trim()).filter(Boolean), [ids]);
+  const providerSearch = useQuery({
+    queryKey: ["admin", "import-provider-search", searchTerm.trim()],
+    queryFn: async () => {
+      const response = await fetch(`/api/search?q=${encodeURIComponent(searchTerm.trim())}`, { headers: { Accept: "application/json" } });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(typeof body.error === "string" ? body.error : "Provider search failed.");
+      return body as ImportSearchResults;
+    },
+    enabled: searchTerm.trim().length >= 2,
+    staleTime: 30_000,
+  });
+  const searchable = ["competition_import", "season_import", "complete_season_import", "complete_competition_import", "match_import", "scorecard_import", "squad_import", "commentary_import", "ball_by_ball_import", "player_import", "team_import"].includes(jobType);
+  const addId = (id: string) => setIds((value) => [...new Set([...value.split(/[\s,;]+/).filter(Boolean), id])].join(", "));
 
   const createJob = useMutation({
     mutationFn: () => {
@@ -70,6 +85,18 @@ export function AdminImportPage() {
         {["complete_season_import", "complete_competition_import"].includes(jobType) && <label className="mt-5 flex items-center gap-2 text-sm text-slate-700"><input type="checkbox" checked={includeScorecards} onChange={(event) => setIncludeScorecards(event.target.checked)} className="size-4 accent-sky-600" />Import scorecards</label>}
         {["match_import", "scorecard_import", "squad_import", "commentary_import", "ball_by_ball_import", "player_import", "team_import"].includes(jobType) && <label className="text-xs font-medium text-slate-600 md:col-span-2">Provider IDs<input value={ids} onChange={(event) => setIds(event.target.value)} placeholder="One or more IDs, separated by commas" className="mt-1 h-10 w-full rounded-lg border border-slate-200 px-3 text-sm text-slate-800" /></label>}
       </div>
+      {searchable && <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-3">
+        <label className="text-xs font-medium text-slate-600">Search provider records<input value={searchTerm} onChange={(event) => setSearchTerm(event.target.value)} placeholder="Search players, teams, competitions, or recent matches" className="mt-1 h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-800" /></label>
+        {searchTerm.trim().length >= 2 && <div className="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
+          {jobType.includes("competition") || jobType.includes("season") ? (providerSearch.data?.series || []).map((record) => <SearchResult key={`series-${record.id}`} title={record.name} kind="Competition" id={record.id} onSelect={() => setSeriesId(record.id)} />) : null}
+          {jobType === "player_import" ? (providerSearch.data?.players || []).map((record) => <SearchResult key={`player-${record.id}`} title={record.name} kind="Player" id={record.id} onSelect={() => addId(record.id)} />) : null}
+          {jobType === "team_import" ? (providerSearch.data?.teams || []).map((record) => <SearchResult key={`team-${record.id}`} title={record.name} kind="Team" id={record.id} onSelect={() => addId(record.id)} />) : null}
+          {["match_import", "scorecard_import", "squad_import", "commentary_import", "ball_by_ball_import"].includes(jobType) ? (providerSearch.data?.matches || []).map((record) => <SearchResult key={`match-${record.id}`} title={`${record.team1.name} vs ${record.team2.name}${record.description ? ` · ${record.description}` : ""}`} kind={record.seriesName || "Match"} id={record.id} onSelect={() => addId(record.id)} />) : null}
+          {providerSearch.isFetching && <p className="text-xs text-slate-500">Searching provider data…</p>}
+          {providerSearch.error && <p role="alert" className="text-xs text-rose-700">{providerSearch.error instanceof Error ? providerSearch.error.message : "Search failed."}</p>}
+          {providerSearch.data && !providerSearch.isFetching && !providerSearch.data.series.length && !providerSearch.data.players.length && !providerSearch.data.teams.length && !providerSearch.data.matches.length && <p className="text-xs text-slate-500">No provider records found.</p>}
+        </div>}
+      </div>}
       <div className="mt-4 flex flex-wrap items-center gap-3"><button disabled={!workerOnline || createJob.isPending} onClick={() => createJob.mutate()} className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#0373B7] px-4 text-sm font-semibold text-white hover:bg-[#05659f] disabled:cursor-not-allowed disabled:opacity-50"><Workflow className="size-4" />{createJob.isPending ? "Queueing…" : "Queue import"}</button><button onClick={() => { void queryClient.invalidateQueries({ queryKey: ["admin", "import-jobs"] }); void health.refetch(); }} className="h-10 rounded-lg border border-slate-200 px-3 text-sm text-slate-600">Refresh</button></div>
       {actionError && <p role="alert" className="mt-3 rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">{actionError}</p>}
     </section>
@@ -90,5 +117,6 @@ export function AdminImportPage() {
 }
 
 function Status({ status }: { status: string }) { const color = status === "completed" ? "bg-emerald-50 text-emerald-700" : status === "running" ? "bg-sky-50 text-sky-700" : status === "failed" || status === "completed_with_errors" ? "bg-rose-50 text-rose-700" : status === "paused" ? "bg-amber-50 text-amber-700" : "bg-slate-100 text-slate-600"; return <span className={`rounded-full px-2 py-1 text-[10px] font-semibold uppercase tracking-wide ${color}`}>{status.replaceAll("_", " ")}</span>; }
+function SearchResult({ title, kind, id, onSelect }: { title: string; kind: string; id: string; onSelect: () => void }) { return <button type="button" onClick={onSelect} className="flex min-w-0 items-center justify-between gap-3 rounded-md border border-slate-200 bg-white px-3 py-2 text-left hover:border-sky-300"><span className="min-w-0"><span className="block truncate text-xs font-medium text-slate-800">{title}</span><span className="mt-0.5 block truncate text-[10px] text-slate-500">{kind} · ID {id}</span></span><span className="shrink-0 text-xs font-semibold text-sky-700">Select</span></button>; }
 function ActionButton({ title, icon, onClick }: { title: string; icon: React.ReactNode; onClick: () => void }) { return <button title={title} aria-label={title} onClick={onClick} className="inline-flex size-9 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:border-sky-300 hover:text-sky-700">{icon}</button>; }
 function JobDetails({ jobId, token }: { jobId: string; token: string }) { const details = useQuery({ queryKey: ["admin", "import-job", jobId], queryFn: () => adminFetch<{ items: Array<Record<string, unknown>> }>(`/import/jobs/${jobId}`, token) }); const logs = useQuery({ queryKey: ["admin", "import-job-logs", jobId], queryFn: () => adminFetch<{ logs: Array<Record<string, unknown>> }>(`/import/jobs/${jobId}/logs`, token) }); return <div className="mt-4 grid gap-4 border-t border-slate-100 pt-4 lg:grid-cols-2"><div><h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500">Records</h4>{details.isLoading ? <p className="mt-2 text-xs text-slate-400">Loading…</p> : <div className="mt-2 max-h-48 space-y-2 overflow-auto">{details.data?.items.map((item) => <div key={String(item.id)} className="rounded-md bg-slate-50 px-3 py-2 text-xs"><span className="font-medium text-slate-700">{String(item.entity_type)} {String(item.external_id)}</span><span className="ml-2 text-slate-500">{String(item.status)}</span>{item.error_detail ? <p className="mt-1 text-rose-700">{String(item.error_detail)}</p> : null}</div>)}</div>}</div><div><h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500">Worker logs</h4>{logs.isLoading ? <p className="mt-2 text-xs text-slate-400">Loading…</p> : <div className="mt-2 max-h-48 space-y-2 overflow-auto">{logs.data?.logs.map((log) => <div key={String(log.id)} className="rounded-md bg-slate-50 px-3 py-2 text-xs"><span className="text-slate-400">{formatAdminDate(log.created_at)}</span><span className="ml-2 font-medium text-slate-600">{String(log.level)}</span><p className="mt-1 text-slate-700">{String(log.message)}</p></div>)}</div>}</div></div>; }
