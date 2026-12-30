@@ -74,58 +74,42 @@ export function AdminAuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    const clients = [getSupabaseBrowserClient(true), getSupabaseBrowserClient(false)].filter(
-      (client): client is SupabaseClient => Boolean(client)
-    );
-    if (clients.length === 0) {
+    const client = getSupabaseBrowserClient();
+    if (!client) {
       setStatus("unavailable");
       setError("Supabase Auth is not configured for this deployment.");
       return;
     }
 
     let active = true;
-    const subscriptions = clients.map((client) =>
-      client.auth.onAuthStateChange((event, nextSession) => {
-        if (!active) return;
-        if (nextSession) {
-          window.setTimeout(() => {
-            if (active) void verify(client, nextSession).catch(() => undefined);
-          }, 0);
-        } else if (event === "SIGNED_OUT") {
-          window.setTimeout(() => {
-            void (async () => {
-              for (const otherClient of clients) {
-                const { data } = await otherClient.auth.getSession();
-                if (data.session) {
-                  if (active) await verify(otherClient, data.session).catch(() => undefined);
-                  return;
-                }
-              }
-              if (active) {
-                setAdmin(null);
-                setSession(null);
-                setStatus("anonymous");
-              }
-            })();
-          }, 0);
-        }
-      })
-    );
+    const { data: subscription } = client.auth.onAuthStateChange((event, nextSession) => {
+      if (!active) return;
+      if (nextSession) {
+        window.setTimeout(() => {
+          if (active) void verify(client, nextSession).catch(() => undefined);
+        }, 0);
+      } else if (event === "SIGNED_OUT") {
+        window.setTimeout(() => {
+          if (!active) return;
+          setAdmin(null);
+          setSession(null);
+          setStatus("anonymous");
+        }, 0);
+      }
+    });
 
     void (async () => {
-      for (const client of clients) {
-        const { data } = await client.auth.getSession();
-        if (data.session) {
-          if (active) await verify(client, data.session).catch(() => undefined);
-          return;
-        }
+      const { data } = await client.auth.getSession();
+      if (data.session) {
+        if (active) await verify(client, data.session).catch(() => undefined);
+        return;
       }
       if (active) setStatus("anonymous");
     })();
 
     return () => {
       active = false;
-      subscriptions.forEach(({ data }) => data.subscription.unsubscribe());
+      subscription.subscription.unsubscribe();
     };
   }, [verify]);
 
@@ -154,10 +138,8 @@ export function AdminAuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const logout = useCallback(async () => {
-    const clients = [getSupabaseBrowserClient(true), getSupabaseBrowserClient(false)].filter(
-      (client): client is SupabaseClient => Boolean(client)
-    );
-    await Promise.allSettled(clients.map((client) => client.auth.signOut()));
+    const client = getSupabaseBrowserClient();
+    if (client) await client.auth.signOut();
     queryClient.removeQueries({ queryKey: ["admin"] });
     setAdmin(null);
     setSession(null);
