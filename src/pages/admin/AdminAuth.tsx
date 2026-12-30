@@ -29,7 +29,7 @@ interface AdminAuthValue {
   error: string | null;
   login: (email: string, password: string, remember: boolean) => Promise<void>;
   logout: () => Promise<void>;
-  verify: (client: SupabaseClient, session: Session) => Promise<AdminIdentity | null>;
+  verify: (client: SupabaseClient, session: Session) => Promise<AdminIdentity>;
 }
 
 const AdminAuthContext = createContext<AdminAuthValue | null>(null);
@@ -55,7 +55,7 @@ export function AdminAuthProvider({ children }: { children: React.ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const verify = useCallback(async (client: SupabaseClient, nextSession: Session): Promise<AdminIdentity | null> => {
+  const verify = useCallback(async (client: SupabaseClient, nextSession: Session): Promise<AdminIdentity> => {
     setStatus("loading");
     try {
       const identity = await verifyAdminSession(client, nextSession);
@@ -69,7 +69,7 @@ export function AdminAuthProvider({ children }: { children: React.ReactNode }) {
       setSession(null);
       setError(cause instanceof Error ? cause.message : "Administrator access could not be verified.");
       setStatus("anonymous");
-      return null;
+      throw cause instanceof Error ? cause : new Error("Administrator access could not be verified.");
     }
   }, []);
 
@@ -89,7 +89,7 @@ export function AdminAuthProvider({ children }: { children: React.ReactNode }) {
         if (!active) return;
         if (nextSession) {
           window.setTimeout(() => {
-            if (active) void verify(client, nextSession);
+            if (active) void verify(client, nextSession).catch(() => undefined);
           }, 0);
         } else if (event === "SIGNED_OUT") {
           window.setTimeout(() => {
@@ -97,7 +97,7 @@ export function AdminAuthProvider({ children }: { children: React.ReactNode }) {
               for (const otherClient of clients) {
                 const { data } = await otherClient.auth.getSession();
                 if (data.session) {
-                  if (active) await verify(otherClient, data.session);
+                  if (active) await verify(otherClient, data.session).catch(() => undefined);
                   return;
                 }
               }
@@ -116,7 +116,7 @@ export function AdminAuthProvider({ children }: { children: React.ReactNode }) {
       for (const client of clients) {
         const { data } = await client.auth.getSession();
         if (data.session) {
-          if (active) await verify(client, data.session);
+          if (active) await verify(client, data.session).catch(() => undefined);
           return;
         }
       }
@@ -147,7 +147,7 @@ export function AdminAuthProvider({ children }: { children: React.ReactNode }) {
         throw new Error(message);
       }
       const identity = await verify(client, data.session);
-      if (!identity) throw new Error("This account is not authorized for CricPulse Admin.");
+      if (!identity) throw new Error("Administrator access could not be verified.");
       queryClient.removeQueries({ queryKey: ["admin"] });
     },
     [queryClient, verify]
