@@ -10,6 +10,7 @@ import {
   UpstreamError,
 } from "./cricbuzz.js";
 import { getEndpointDiagnosticsReport } from "./endpointRegistry.js";
+import importAdminRouter from "./import/routes.js";
 import {
   adaptCommentary,
   adaptFullCommentary,
@@ -76,6 +77,8 @@ router.use((req, res, next) => {
 router.get("/admin/session", requireAdmin, (_req, res) => {
   res.json({ authenticated: true, admin: res.locals.adminUser });
 });
+
+router.use("/admin/import", importAdminRouter);
 
 const ADMIN_RESOURCE_TABLES: Record<string, { table: string; orderBy: string; searchColumns: string[] }> = {
   competitions: { table: "series", orderBy: "created_at", searchColumns: ["name", "short_name"] },

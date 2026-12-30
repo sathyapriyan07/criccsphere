@@ -3,6 +3,7 @@ import { AdminAuthProvider, AdminRouteGuard } from "./AdminAuth";
 import { AdminDashboard } from "./AdminDashboard";
 import { AdminLayout } from "./AdminLayout";
 import { AdminLoginPage } from "./AdminLoginPage";
+import { AdminImportPage } from "./AdminImportPage";
 import {
   AdminApiHealthPage,
   AdminDatabaseHealthPage,
@@ -19,7 +20,7 @@ export function AdminRouter() {
           <Route element={<AdminLayout />}>
             <Route index element={<Navigate to="dashboard" replace />} />
             <Route path="dashboard" element={<AdminDashboard />} />
-            <Route path="import" element={<AdminResourcePage resource="imports" title="Data import" description="Import jobs recorded in the database" />} />
+            <Route path="import" element={<AdminImportPage />} />
             <Route path="competitions" element={<AdminResourcePage resource="competitions" title="Competitions" description="Competition records and provider identifiers" />} />
             <Route path="seasons" element={<AdminResourcePage resource="seasons" title="Seasons" description="Verified competition seasons stored in Supabase" />} />
             <Route path="matches" element={<AdminResourcePage resource="matches" title="Matches" description="Fixtures, results, and match state" />} />

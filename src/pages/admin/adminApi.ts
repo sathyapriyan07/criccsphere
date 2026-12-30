@@ -1,6 +1,7 @@
-export async function adminFetch<T>(path: string, accessToken: string): Promise<T> {
+export async function adminFetch<T>(path: string, accessToken: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(`/api/admin${path}`, {
-    headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json" },
+    ...init,
+    headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json", ...(init.headers || {}) },
   });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
