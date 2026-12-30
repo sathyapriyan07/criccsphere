@@ -81,3 +81,4 @@ create table if not exists public.import_worker_heartbeats (
   metadata jsonb not null default '{}'::jsonb
 );
 alter table public.import_worker_heartbeats enable row level security;
+grant all privileges on table public.import_worker_heartbeats to service_role;
