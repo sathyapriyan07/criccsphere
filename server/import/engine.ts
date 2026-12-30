@@ -9,7 +9,7 @@ const PROVIDER = "cricbuzz";
 
 function requiredDb(): Db {
   const db = getSupabaseAdminClient();
-  if (!db) throw new Error("Supabase service credentials are not configured for the worker.");
+  if (!db) throw new Error("Supabase service credentials are not configured for the import API.");
   return db;
 }
 
@@ -95,6 +95,61 @@ async function putSeries(series: Row): Promise<string | null> {
   return row.id;
 }
 
+async function putSeason(series: Row, seriesId: string): Promise<string | null> {
+  const providerId = str(series.id);
+  const name = str(series.name).trim();
+  if (!providerId || !name) return null;
+  const startDate = str(series.start_date) || null;
+  const endDate = str(series.end_date) || null;
+  const yearFromDate = startDate?.match(/^(\d{4})/)?.[1];
+  const yearFromName = name.match(/\b(19\d{2}|20\d{2})\b/)?.[1];
+  const matchCounts = obj(series.match_counts);
+  const totalMatches = Object.values(matchCounts).reduce<number>((total, value) => total + (num(value) || 0), 0) || num(series.total_matches);
+  const row = await upsert("series_seasons", {
+    provider: PROVIDER, provider_id: providerId, series_id: seriesId, season_name: name,
+    season_year: yearFromDate ? Number(yearFromDate) : yearFromName ? Number(yearFromName) : null,
+    start_date: startDate, end_date: endDate, total_matches: totalMatches,
+    updated_at: new Date().toISOString(),
+  }, "provider,provider_id");
+  return row.id;
+}
+
+async function putSeriesBatch(seriesList: Row[]) {
+  const uniqueSeries = new Map(seriesList.map((series) => [str(series.id), series]));
+  const rows = [...uniqueSeries.values()].flatMap((series) => {
+    const id = str(series.id); const name = str(series.name).trim();
+    return id && name ? [{ provider: PROVIDER, provider_id: id, name, short_name: str(series.short_name) || null, competition_type: str(series.category) || null, description: str(series.description) || null, logo_url: str(series.image || series.logo) || null, updated_at: new Date().toISOString() }] : [];
+  });
+  if (!rows.length) return;
+  const { error } = await requiredDb().from("series").upsert(rows, { onConflict: "provider,provider_id" });
+  if (error) throw new Error(`Could not save discovered competitions: ${error.message}`);
+}
+
+async function putSeasonBatch(seriesList: Row[]) {
+  const uniqueSeries = [...new Map(seriesList.map((series) => [str(series.id), series])).values()];
+  const ids = [...new Set(uniqueSeries.map((series) => str(series.id)).filter(Boolean))];
+  if (!ids.length) return;
+  const { data: parents, error: parentError } = await requiredDb().from("series").select("id,provider_id").eq("provider", PROVIDER).in("provider_id", ids);
+  if (parentError) throw new Error(`Could not resolve discovered competitions: ${parentError.message}`);
+  const localIds = new Map((parents || []).map((parent) => [String(parent.provider_id), String(parent.id)]));
+  const rows = uniqueSeries.flatMap((series) => {
+    const providerId = str(series.id); const name = str(series.name).trim(); const seriesId = localIds.get(providerId);
+    if (!providerId || !name || !seriesId) return [];
+    const startDate = str(series.start_date) || null; const endDate = str(series.end_date) || null;
+    const year = startDate?.match(/^(\d{4})/)?.[1] || name.match(/\b(19\d{2}|20\d{2})\b/)?.[1];
+    return [{ provider: PROVIDER, provider_id: providerId, series_id: seriesId, season_name: name, season_year: year ? Number(year) : null,
+      start_date: startDate, end_date: endDate, updated_at: new Date().toISOString() }];
+  });
+  if (!rows.length) return;
+  const { error } = await requiredDb().from("series_seasons").upsert(rows, { onConflict: "provider,provider_id" });
+  if (error) throw new Error(`Could not save discovered seasons: ${error.message}`);
+}
+
+async function markDiscoveredItems(jobId: string, entityType: string) {
+  const { error } = await requiredDb().from("import_job_items").update({ status: "succeeded", completed_at: new Date().toISOString() }).eq("job_id", jobId).eq("entity_type", entityType);
+  if (error) throw new Error(`Could not checkpoint discovered ${entityType} records: ${error.message}`);
+}
+
 async function putMatch(match: Row, fallbackSeriesId?: string): Promise<string | null> {
   const id = str(match.id);
   if (!id) return null;
@@ -113,6 +168,7 @@ async function putMatch(match: Row, fallbackSeriesId?: string): Promise<string |
   const seriesRef = obj(match.series);
   const seriesId = str(seriesRef.id || fallbackSeriesId);
   const localSeriesId = seriesId ? await putSeries({ ...seriesRef, id: seriesId, name: seriesRef.name || match.series_name }) : null;
+  const localSeasonId = localSeriesId && seriesRef.name ? await putSeason(seriesRef, localSeriesId) : null;
   const result = obj(match.result);
   const toss = obj(match.toss);
   const statusValue = str(match.status_category || match.state || match.status).toLowerCase();
@@ -126,7 +182,7 @@ async function putMatch(match: Row, fallbackSeriesId?: string): Promise<string |
     match_name: str(match.description || match.name) || `Match ${id}`,
     match_number: str(match.match_number) || null, match_format: format,
     match_type: str(match.type) || null,
-    series_season_id: null,
+    series_season_id: localSeasonId,
     team1_id: team1Id, team2_id: team2Id, venue_id: venueId,
     start_time: date(match.start_time), end_time: date(match.end_time), match_status: status,
     toss_winner_id: await findTeamId(toss.winner_team_id),
@@ -136,7 +192,13 @@ async function putMatch(match: Row, fallbackSeriesId?: string): Promise<string |
     result_type: str(result.type) || null,
     is_published: false, last_synced_at: new Date().toISOString(), updated_at: new Date().toISOString(),
   }, "provider,provider_id");
-  if (localSeriesId) void localSeriesId;
+  if (localSeasonId) {
+    const seasonTeams = [...new Set([team1Id, team2Id].filter((id): id is string => Boolean(id)))].map((team_id) => ({ series_season_id: localSeasonId, team_id }));
+    if (seasonTeams.length) {
+      const { error } = await requiredDb().from("series_teams").upsert(seasonTeams, { onConflict: "series_season_id,team_id" });
+      if (error) throw new Error(`Could not save season teams: ${error.message}`);
+    }
+  }
   return row.id;
 }
 
@@ -158,8 +220,9 @@ function flattenMatches(response: Row): Row[] {
 }
 
 async function recordDiscovered(jobId: string, kind: string, ids: string[], endpoint: string) {
-  if (!ids.length) return;
-  const rows = ids.map((external_id) => ({ job_id: jobId, entity_type: kind, external_id, status: "pending", provider_endpoint: endpoint }));
+  const uniqueIds = [...new Set(ids.filter(Boolean))];
+  if (!uniqueIds.length) return;
+  const rows = uniqueIds.map((external_id) => ({ job_id: jobId, entity_type: kind, external_id, status: "pending", provider_endpoint: endpoint }));
   const { error } = await requiredDb().from("import_job_items").upsert(rows, { onConflict: "job_id,entity_type,external_id", ignoreDuplicates: true });
   if (error) throw new Error(`Could not persist discovered records: ${error.message}`);
 }
@@ -168,7 +231,7 @@ export interface JobContext {
   jobId: string;
   jobType: ImportJobType;
   config: ImportConfig;
-  workerId: string;
+  executionId: string;
   item: ImportItem;
 }
 
@@ -181,10 +244,10 @@ export async function discoverJob(jobId: string, jobType: ImportJobType, config:
     endpoint = "/series"; entity = "competition";
     const raw = await fetchCricbuzz<Row>(endpoint, { type: config.providerType || "all" });
     const series = arr(raw.series);
-    for (const item of series) await putSeries(item);
+    await putSeriesBatch(series);
     ids = series.map((item) => str(item.id)).filter(Boolean);
     await recordDiscovered(jobId, entity, ids, endpoint);
-    await requiredDb().from("import_job_items").update({ status: "succeeded", completed_at: new Date().toISOString() }).eq("job_id", jobId).eq("entity_type", entity);
+    await markDiscoveredItems(jobId, entity);
     await saveRaw(entity, `list:${config.providerType || "all"}`, raw);
   } else if (jobType === "team_discovery") {
     endpoint = "/teams"; entity = "team";
@@ -202,14 +265,19 @@ export async function discoverJob(jobId: string, jobType: ImportJobType, config:
     const raw = await fetchCricbuzz<Row>(endpoint, { year: config.year });
     const archived: Row[] = [];
     for (const yearGroup of arr(raw.years)) archived.push(...arr(yearGroup.series));
-    for (const item of archived) await putSeries(item);
+    await putSeriesBatch(archived);
+    await putSeasonBatch(archived);
     ids = archived.map((item) => str(item.id)).filter(Boolean);
     await recordDiscovered(jobId, entity, ids, endpoint);
-    await requiredDb().from("import_job_items").update({ status: "succeeded", completed_at: new Date().toISOString() }).eq("job_id", jobId).eq("entity_type", entity);
+    await markDiscoveredItems(jobId, entity);
     await saveRaw(entity, `archive:${config.year}`, raw);
   } else if (["season_import", "complete_season_import", "complete_competition_import"].includes(jobType)) {
     const seriesId = await resolveSeriesProviderId(config);
     if (!seriesId) throw new Error("A valid competitionId or seriesId is required for season imports.");
+    const details = await fetchCricbuzz<Row>("/series/details", { series: seriesId });
+    if (!str(details.id) || !str(details.name)) throw new Error("Provider returned invalid competition or season details.");
+    const localSeriesId = await putSeries(details);
+    if (localSeriesId) await putSeason(details, localSeriesId);
     endpoint = "/series/matches"; entity = "match";
     const raw = await fetchCricbuzz<Row>(endpoint, { series: seriesId });
     const matches = flattenMatches(raw);
@@ -517,8 +585,8 @@ export async function setJobProgress(jobId: string, fields: Row) {
   if (error) throw new Error(`Could not persist import progress: ${error.message}`);
 }
 
-export async function getRunnableItems(jobId: string): Promise<ImportItem[]> {
-  const { data, error } = await requiredDb().from("import_job_items").select("id,entity_type,external_id,status,attempts,provider_endpoint").eq("job_id", jobId).in("status", ["pending", "failed"]).lt("attempts", 4).order("created_at").limit(1000);
+export async function getRunnableItems(jobId: string, limit = 2): Promise<ImportItem[]> {
+  const { data, error } = await requiredDb().from("import_job_items").select("id,entity_type,external_id,status,attempts,provider_endpoint").eq("job_id", jobId).eq("status", "pending").lt("attempts", 4).order("created_at").limit(Math.max(1, Math.min(limit, 10)));
   if (error) throw new Error(`Could not read import items: ${error.message}`);
   return (data || []) as ImportItem[];
 }
@@ -534,7 +602,7 @@ export async function getJobControl(jobId: string): Promise<{ status: string; lo
   return data as { status: string; locked_by: string | null };
 }
 
-export async function finishJob(jobId: string, workerId: string) {
+export async function finishJob(jobId: string, executionId: string) {
   const db = requiredDb();
   const { data: items, error: itemError } = await db.from("import_job_items").select("status").eq("job_id", jobId);
   if (itemError) throw itemError;
@@ -544,8 +612,84 @@ export async function finishJob(jobId: string, workerId: string) {
   const skipped = list.filter((item) => item.status === "skipped").length;
   const processed = successful + failed + skipped;
   const status = failed ? "completed_with_errors" : "completed";
-  const { error } = await db.from("import_jobs").update({ status, total_records: list.length, processed_records: processed, successful_records: successful, failed_records: failed, skipped_records: skipped, progress_percentage: list.length ? 100 : 100, completed_at: new Date().toISOString(), current_operation: status, current_record: null, current_record_id: null, current_endpoint: null, locked_by: null, lock_expires_at: null, error_summary: failed ? `${failed} item(s) failed.` : null, updated_at: new Date().toISOString() }).eq("id", jobId).eq("locked_by", workerId);
+  const { error } = await db.from("import_jobs").update({ status, total_records: list.length, processed_records: processed, successful_records: successful, failed_records: failed, skipped_records: skipped, progress_percentage: list.length ? 100 : 100, completed_at: new Date().toISOString(), current_operation: status, current_record: null, current_record_id: null, current_endpoint: null, locked_by: null, lock_expires_at: null, error_summary: failed ? `${failed} item(s) failed.` : null, updated_at: new Date().toISOString() }).eq("id", jobId).eq("locked_by", executionId);
   if (error) throw new Error(`Could not finish import job: ${error.message}`);
+}
+
+export async function executeImportBatch(jobId: string, batchSize = 2): Promise<Row> {
+  const db = requiredDb();
+  const runId = `direct:${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+  const now = new Date().toISOString();
+  const { data: before, error: beforeError } = await db.from("import_jobs").select("started_at").eq("id", jobId).maybeSingle();
+  if (beforeError) throw new Error(`Could not read import job: ${beforeError.message}`);
+  if (!before) throw new Error("Import job not found.");
+  const { data: claimed, error: claimError } = await db.from("import_jobs").update({
+    locked_by: runId, lock_expires_at: new Date(Date.now() + 180_000).toISOString(), heartbeat_at: now,
+    status: "running", started_at: before.started_at || now, updated_at: now,
+  }).eq("id", jobId).in("status", ["pending", "queued", "running"]).or(`locked_by.is.null,lock_expires_at.lt.${now}`).select("*").maybeSingle();
+  if (claimError) throw new Error(`Could not claim import job: ${claimError.message}`);
+  if (!claimed) throw new Error("This import job is already being processed or cannot be started.");
+
+  try {
+    const job = claimed as Row;
+    const { error: recoveryError } = await db.from("import_job_items").update({ status: "pending", updated_at: new Date().toISOString() }).eq("job_id", jobId).eq("status", "running").lt("attempts", 4);
+    if (recoveryError) throw new Error(`Could not recover interrupted import items: ${recoveryError.message}`);
+    const { error: exhaustedError } = await db.from("import_job_items").update({ status: "failed", error_code: "ATTEMPTS_EXHAUSTED", error_detail: "The import request ended after the maximum retry count.", completed_at: new Date().toISOString(), updated_at: new Date().toISOString() }).eq("job_id", jobId).eq("status", "running").gte("attempts", 4);
+    if (exhaustedError) throw new Error(`Could not finalize exhausted import items: ${exhaustedError.message}`);
+    const config = await jobConfig(jobId);
+    let checkpoint = obj(job.checkpoint);
+    if (!checkpoint.discoveryComplete) {
+      await setJobProgress(jobId, { status: "discovering", current_operation: "discovering", current_record: null, current_record_id: null });
+      await logImport(jobId, "info", "Discovering import records");
+      await discoverJob(jobId, job.job_type, config);
+      checkpoint = { discoveryComplete: true };
+    }
+
+    const items = await getRunnableItems(jobId, batchSize);
+    for (const item of items) {
+      const { error: itemStartError } = await db.from("import_job_items").update({ status: "running", attempts: item.attempts + 1, started_at: new Date().toISOString(), completed_at: null, error_code: null, error_detail: null, updated_at: new Date().toISOString() }).eq("id", item.id);
+      if (itemStartError) throw new Error(`Could not start import item: ${itemStartError.message}`);
+      await setJobProgress(jobId, { status: "running", current_record: `${item.entity_type} ${item.external_id}`, current_record_id: item.external_id, current_operation: job.job_type, current_endpoint: item.provider_endpoint || null, heartbeat_at: new Date().toISOString(), checkpoint: { ...checkpoint, discoveryComplete: true, lastStartedItem: item.external_id, lastStartedAt: new Date().toISOString() } });
+      await logImport(jobId, "info", `Importing ${item.entity_type} ${item.external_id}`, { endpoint: item.provider_endpoint || null }, item.id);
+      try {
+        const result = await processImportItem({ jobId, jobType: job.job_type, config, executionId: runId, item });
+        await updateItem(item, { status: result, completed_at: new Date().toISOString(), error_code: null, error_detail: null });
+        await logImport(jobId, result === "skipped" ? "warn" : "info", `${item.entity_type} ${item.external_id} ${result}`, undefined, item.id);
+      } catch (cause) {
+        const message = cause instanceof Error ? cause.message : String(cause);
+        const code = cause && typeof cause === "object" && "code" in cause ? String((cause as { code: unknown }).code) : "IMPORT_ITEM_FAILED";
+        await updateItem(item, { status: "failed", completed_at: new Date().toISOString(), error_code: code, error_detail: message.slice(0, 2_000) });
+        await logImport(jobId, "error", `Failed ${item.entity_type} ${item.external_id}`, { code, message }, item.id);
+      }
+      const { data: statuses, error: statusError } = await db.from("import_job_items").select("status").eq("job_id", jobId);
+      if (statusError) throw new Error(statusError.message);
+      const list = statuses || [];
+      const succeeded = list.filter((item) => item.status === "succeeded").length;
+      const failed = list.filter((item) => item.status === "failed").length;
+      const skipped = list.filter((item) => item.status === "skipped").length;
+      const processed = succeeded + failed + skipped;
+      await setJobProgress(jobId, { total_records: list.length, processed_records: processed, successful_records: succeeded, failed_records: failed, skipped_records: skipped, progress_percentage: list.length ? (processed / list.length) * 100 : 0, heartbeat_at: new Date().toISOString() });
+    }
+
+    const { data: allItems, error: allError } = await db.from("import_job_items").select("status").eq("job_id", jobId);
+    if (allError) throw new Error(allError.message);
+    const pending = (allItems || []).some((item) => item.status === "pending");
+    if (!pending) {
+      await finishJob(jobId, runId);
+      await logImport(jobId, "info", "Import job finished");
+    } else {
+      const { error } = await db.from("import_jobs").update({ status: "running", current_operation: "waiting for next import batch", current_record: null, current_record_id: null, current_endpoint: null, locked_by: null, lock_expires_at: null, heartbeat_at: new Date().toISOString(), updated_at: new Date().toISOString() }).eq("id", jobId).eq("locked_by", runId);
+      if (error) throw new Error(`Could not checkpoint import batch: ${error.message}`);
+    }
+    const { data: finalJob, error: finalError } = await db.from("import_jobs").select("*").eq("id", jobId).single();
+    if (finalError) throw new Error(finalError.message);
+    return finalJob as Row;
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : String(cause);
+    await db.from("import_jobs").update({ status: "failed", error_summary: message.slice(0, 2_000), completed_at: new Date().toISOString(), current_operation: "failed", locked_by: null, lock_expires_at: null, updated_at: new Date().toISOString() }).eq("id", jobId).eq("locked_by", runId);
+    await logImport(jobId, "error", "Import batch failed", { message });
+    throw cause;
+  }
 }
 
 export async function jobConfig(jobId: string): Promise<ImportConfig> {

@@ -1,13 +1,13 @@
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, CirclePause, CirclePlay, Clock3, FileText, RotateCcw, Square, Workflow } from "lucide-react";
+import { Activity, CirclePlay, Clock3, FileText, RotateCcw, Workflow } from "lucide-react";
 import { useAdminAuth } from "./AdminAuth";
 import { adminFetch, formatAdminDate } from "./adminApi";
 
 type JobType = "competition_discovery" | "season_discovery" | "team_discovery" | "competition_import" | "season_import" | "match_import" | "scorecard_import" | "player_import" | "team_import" | "squad_import" | "commentary_import" | "ball_by_ball_import" | "complete_season_import" | "complete_competition_import";
-interface ImportJob { id: string; job_type: JobType; entity_type: string; status: string; total_records: number; processed_records: number; successful_records: number; failed_records: number; skipped_records: number; progress_percentage: number; current_record: string | null; current_operation: string | null; current_endpoint: string | null; started_at: string | null; heartbeat_at: string | null; completed_at: string | null; error_summary: string | null; created_at: string; }
+interface ImportJob { id: string; job_type: JobType; entity_type: string; status: string; total_records: number; processed_records: number; successful_records: number; failed_records: number; skipped_records: number; progress_percentage: number; current_record: string | null; current_operation: string | null; current_endpoint: string | null; started_at: string | null; heartbeat_at: string | null; completed_at: string | null; error_summary: string | null; created_at: string; locked_by: string | null; }
 interface JobList { jobs: ImportJob[] }
-interface WorkerHealth { available: boolean; workers: Array<{ worker_id: string; current_job_id: string | null; heartbeat_at: string; healthy: boolean }> }
+interface ImportApiHealth { available: boolean; mode: string; batchSize: number }
 interface ImportSearchResults { players: Array<{ id: string; name: string; role?: string | null }>; teams: Array<{ id: string; name: string; shortName?: string }>; series: Array<{ id: string; name: string }>; matches: Array<{ id: string; description?: string; team1: { name: string }; team2: { name: string }; seriesName?: string }> }
 const labels: Record<JobType, string> = {
   competition_discovery: "Discover competitions", season_discovery: "Discover historical competitions by year", team_discovery: "Discover teams", competition_import: "Import competition",
@@ -31,10 +31,27 @@ export function AdminImportPage() {
   const [includeScorecards, setIncludeScorecards] = useState(true);
   const [detailsJob, setDetailsJob] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const health = useQuery({ queryKey: ["admin", "import-worker-health"], queryFn: () => adminFetch<WorkerHealth>("/import/worker/health", token), refetchInterval: 5000 });
+  const pumping = useRef(new Set<string>());
+  const health = useQuery({ queryKey: ["admin", "import-api-health"], queryFn: () => adminFetch<ImportApiHealth>("/import/health", token), refetchInterval: 5000 });
   const jobs = useQuery({ queryKey: ["admin", "import-jobs"], queryFn: () => adminFetch<JobList>("/import/jobs?limit=50", token), refetchInterval: 3000 });
-  const workerOnline = Boolean(health.data?.available);
+  const apiAvailable = Boolean(health.data?.available);
   const parsedIds = useMemo(() => ids.split(/[\s,;]+/).map((id) => id.trim()).filter(Boolean), [ids]);
+  const pumpJob = useCallback(async (jobId: string) => {
+    if (pumping.current.has(jobId)) return;
+    pumping.current.add(jobId);
+    try {
+      while (true) {
+        const result = await adminFetch<{ job: ImportJob; hasMore: boolean }>(`/import/jobs/${jobId}/run`, token, { method: "POST" });
+        void queryClient.invalidateQueries({ queryKey: ["admin", "import-jobs"] });
+        if (result.job.status !== "running") break;
+      }
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "Import batch failed.");
+    } finally {
+      pumping.current.delete(jobId);
+      void queryClient.invalidateQueries({ queryKey: ["admin", "import-jobs"] });
+    }
+  }, [queryClient, token]);
   const providerSearch = useQuery({
     queryKey: ["admin", "import-provider-search", searchTerm.trim()],
     queryFn: async () => {
@@ -61,22 +78,27 @@ export function AdminImportPage() {
       if (["complete_season_import", "complete_competition_import"].includes(jobType)) config.modules = includeScorecards ? ["matches", "scorecards"] : ["matches"];
       return adminFetch<{ job: ImportJob }>("/import/jobs", token, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jobType, config }) });
     },
-    onSuccess: () => { setActionError(null); setIds(""); void queryClient.invalidateQueries({ queryKey: ["admin", "import-jobs"] }); },
+    onSuccess: (result) => { setActionError(null); setIds(""); void queryClient.invalidateQueries({ queryKey: ["admin", "import-jobs"] }); if (result.job.status === "running") void pumpJob(result.job.id); },
     onError: (error) => setActionError(error instanceof Error ? error.message : "Could not queue import."),
   });
   const act = useMutation({
-    mutationFn: ({ id, action }: { id: string; action: string }) => adminFetch(`/import/jobs/${id}/${action}`, token, { method: "POST" }),
-    onSuccess: () => { setActionError(null); void queryClient.invalidateQueries({ queryKey: ["admin", "import-jobs"] }); },
+    mutationFn: ({ id, action }: { id: string; action: string }) => adminFetch<{ job: ImportJob; hasMore?: boolean }>(`/import/jobs/${id}/${action}`, token, { method: "POST" }),
+    onSuccess: (result) => { setActionError(null); void queryClient.invalidateQueries({ queryKey: ["admin", "import-jobs"] }); if (result.job.status === "running") void pumpJob(result.job.id); },
     onError: (error) => setActionError(error instanceof Error ? error.message : "Import action failed."),
   });
+
+  useEffect(() => {
+    const resumable = jobs.data?.jobs.find((job) => job.status === "running" && !job.locked_by && !pumping.current.has(job.id));
+    if (resumable) void pumpJob(resumable.id);
+  }, [jobs.data, pumpJob]);
 
   return <div className="space-y-5">
     <section className="rounded-xl border border-slate-200 bg-white p-5">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div><h2 className="font-semibold text-slate-900">Cricket data imports</h2><p className="mt-1 text-sm text-slate-500">Create durable jobs handled by the backend worker.</p></div>
-        <div className={`inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-xs font-medium ${workerOnline ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-700"}`}><span className={`size-2 rounded-full ${workerOnline ? "bg-emerald-500" : "bg-rose-500"}`} />{workerOnline ? "Worker online" : health.isLoading ? "Checking worker…" : "Worker offline"}</div>
+        <div><h2 className="font-semibold text-slate-900">Cricket data imports</h2><p className="mt-1 text-sm text-slate-500">Start verified provider imports in small backend batches.</p></div>
+        <div className={`inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-xs font-medium ${apiAvailable ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-700"}`}><span className={`size-2 rounded-full ${apiAvailable ? "bg-emerald-500" : "bg-rose-500"}`} />{apiAvailable ? "Import API ready" : health.isLoading ? "Checking import API…" : "Import API unavailable"}</div>
       </div>
-      {!workerOnline && <p role="status" className="mt-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">Jobs cannot execute while the worker is offline. Start the backend with <code>npm run worker</code>.</p>}
+      {!apiAvailable && <p role="status" className="mt-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">The backend cannot currently reach the import database. Imports will be available when the API is healthy.</p>}
       <div className="mt-5 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
         <label className="text-xs font-medium text-slate-600">Import operation<select value={jobType} onChange={(event) => setJobType(event.target.value as JobType)} className="mt-1 h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-800">{Object.entries(labels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
         {["competition_discovery", "team_discovery"].includes(jobType) && <label className="text-xs font-medium text-slate-600">Provider category<select value={providerType} onChange={(event) => setProviderType(event.target.value)} className="mt-1 h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-800">{(jobType === "team_discovery" ? ["international", "league", "domestic", "women"] : ["all", "international", "league", "domestic", "women"]).map((value) => <option key={value}>{value}</option>)}</select></label>}
@@ -97,14 +119,14 @@ export function AdminImportPage() {
           {providerSearch.data && !providerSearch.isFetching && !providerSearch.data.series.length && !providerSearch.data.players.length && !providerSearch.data.teams.length && !providerSearch.data.matches.length && <p className="text-xs text-slate-500">No provider records found.</p>}
         </div>}
       </div>}
-      <div className="mt-4 flex flex-wrap items-center gap-3"><button disabled={!workerOnline || createJob.isPending} onClick={() => createJob.mutate()} className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#0373B7] px-4 text-sm font-semibold text-white hover:bg-[#05659f] disabled:cursor-not-allowed disabled:opacity-50"><Workflow className="size-4" />{createJob.isPending ? "Queueing…" : "Queue import"}</button><button onClick={() => { void queryClient.invalidateQueries({ queryKey: ["admin", "import-jobs"] }); void health.refetch(); }} className="h-10 rounded-lg border border-slate-200 px-3 text-sm text-slate-600">Refresh</button></div>
+      <div className="mt-4 flex flex-wrap items-center gap-3"><button disabled={!apiAvailable || createJob.isPending} onClick={() => createJob.mutate()} className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#0373B7] px-4 text-sm font-semibold text-white hover:bg-[#05659f] disabled:cursor-not-allowed disabled:opacity-50"><Workflow className="size-4" />{createJob.isPending ? "Importing first batch…" : "Start import"}</button><span className="text-xs text-slate-500">Requests process batches of {health.data?.batchSize || 1} records.</span><button onClick={() => { void queryClient.invalidateQueries({ queryKey: ["admin", "import-jobs"] }); void health.refetch(); }} className="h-10 rounded-lg border border-slate-200 px-3 text-sm text-slate-600">Refresh</button></div>
       {actionError && <p role="alert" className="mt-3 rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">{actionError}</p>}
     </section>
 
     <section className="overflow-hidden rounded-xl border border-slate-200 bg-white">
       <div className="flex items-center gap-2 border-b border-slate-100 px-5 py-4"><Activity className="size-4 text-sky-700" /><div><h2 className="font-semibold text-slate-900">Import jobs</h2><p className="mt-0.5 text-xs text-slate-500">State, counts, and checkpoints are read from Supabase.</p></div></div>
       {jobs.isLoading ? <p className="p-6 text-sm text-slate-500">Loading jobs…</p> : jobs.error ? <p className="p-6 text-sm text-rose-700">{jobs.error instanceof Error ? jobs.error.message : "Could not load import jobs."}</p> : jobs.data?.jobs.length ? <div className="divide-y divide-slate-100">{jobs.data.jobs.map((job) => <article key={job.id} className="p-4 sm:p-5">
-        <div className="flex flex-wrap items-start justify-between gap-3"><div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><h3 className="text-sm font-semibold text-slate-900">{labels[job.job_type] || job.job_type}</h3><Status status={job.status} /></div><p className="mt-1 break-all text-xs text-slate-500">{job.id} · {formatAdminDate(job.created_at)}</p></div><div className="flex flex-wrap gap-2">{job.status === "running" && <ActionButton title="Pause" icon={<CirclePause className="size-4" />} onClick={() => act.mutate({ id: job.id, action: "pause" })} />}{job.status === "paused" && <ActionButton title="Resume" icon={<CirclePlay className="size-4" />} onClick={() => act.mutate({ id: job.id, action: "resume" })} />}{!terminal.has(job.status) && <ActionButton title="Cancel" icon={<Square className="size-3" />} onClick={() => act.mutate({ id: job.id, action: "cancel" })} />}{["failed", "completed_with_errors"].includes(job.status) && <ActionButton title="Retry failed" icon={<RotateCcw className="size-4" />} onClick={() => act.mutate({ id: job.id, action: "retry" })} />}{terminal.has(job.status) && job.status !== "cancelled" && <ActionButton title="View details and logs" icon={<FileText className="size-4" />} onClick={() => setDetailsJob(detailsJob === job.id ? null : job.id)} />}</div></div>
+        <div className="flex flex-wrap items-start justify-between gap-3"><div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><h3 className="text-sm font-semibold text-slate-900">{labels[job.job_type] || job.job_type}</h3><Status status={job.status} /></div><p className="mt-1 break-all text-xs text-slate-500">{job.id} · {formatAdminDate(job.created_at)}</p></div><div className="flex flex-wrap gap-2">{job.status === "running" && !job.locked_by && <ActionButton title="Process next batch" icon={<CirclePlay className="size-4" />} onClick={() => act.mutate({ id: job.id, action: "run" })} />}{["failed", "completed_with_errors"].includes(job.status) && <ActionButton title="Retry failed" icon={<RotateCcw className="size-4" />} onClick={() => act.mutate({ id: job.id, action: "retry" })} />}{terminal.has(job.status) && <ActionButton title="View details and logs" icon={<FileText className="size-4" />} onClick={() => setDetailsJob(detailsJob === job.id ? null : job.id)} />}</div></div>
         <div className="mt-4 h-2 overflow-hidden rounded-full bg-slate-100"><div className="h-full rounded-full bg-sky-600 transition-[width]" style={{ width: `${Math.max(0, Math.min(100, Number(job.progress_percentage) || 0))}%` }} /></div>
         <div className="mt-2 grid grid-cols-2 gap-2 text-xs text-slate-500 sm:grid-cols-4"><span>Progress: {Number(job.progress_percentage || 0).toFixed(0)}%</span><span>Processed: {job.processed_records}/{job.total_records}</span><span>Saved: {job.successful_records} · Skipped: {job.skipped_records}</span><span>Failed: {job.failed_records}</span></div>
         {(job.current_operation || job.current_record || job.current_endpoint) && <p className="mt-2 break-all text-xs text-slate-600">{job.current_operation || "Working"}{job.current_record ? ` · ${job.current_record}` : ""}{job.current_endpoint ? ` · ${job.current_endpoint}` : ""}</p>}

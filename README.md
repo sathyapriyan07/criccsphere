@@ -19,3 +19,9 @@ View your app in AI Studio: https://ai.studio/apps/fba8f08a-9761-4b1e-8752-e2466
 3. Run the app:
    `npm run dev`
 # criccsphere
+
+## Admin data imports
+
+Imports run as authenticated, bounded backend API batches. The admin page sends the next batch while a job is active; each batch writes its actual item results and checkpoint to Supabase. No Redis service or separate worker process is needed.
+
+Apply Supabase migrations in order. `IMPORT_BATCH_SIZE` controls records per request (1 by default, maximum 5). For scorecards and complete competition imports, keep it at 1 to limit each request duration.

@@ -3,6 +3,7 @@ import { z } from "zod";
 import { getSupabaseAdminClient } from "../database/supabase.js";
 import { requireAdmin } from "../auth/admin.js";
 import { getEndpointDiagnosticsReport } from "../endpointRegistry.js";
+import { executeImportBatch } from "./engine.js";
 
 const router = Router();
 const jobTypes = [
@@ -24,19 +25,17 @@ const createSchema = z.object({ jobType: z.enum(jobTypes), config: configSchema.
 
 function dbOr503(res: Response) {
   const db = getSupabaseAdminClient();
-  if (!db) res.status(503).json({ error: "Import worker database access is not configured." });
+  if (!db) res.status(503).json({ error: "Import database access is not configured." });
   return db;
 }
 
 router.use(requireAdmin);
 
-router.get("/worker/health", async (_req, res) => {
+router.get("/health", async (_req, res) => {
   const db = dbOr503(res); if (!db) return;
-  const { data, error } = await db.from("import_worker_heartbeats").select("worker_id,current_job_id,heartbeat_at,worker_version").order("heartbeat_at", { ascending: false }).limit(20);
-  if (error) return res.status(503).json({ error: "Worker health is unavailable. Apply the import worker migration and start the worker process." });
-  const now = Date.now();
-  const workers = (data || []).map((worker) => ({ ...worker, healthy: now - new Date(worker.heartbeat_at).getTime() < 60_000 }));
-  return res.json({ available: workers.some((worker) => worker.healthy), workers, checkedAt: new Date().toISOString() });
+  const { error } = await db.from("import_jobs").select("id", { head: true, count: "exact" }).limit(1);
+  if (error) return res.status(503).json({ available: false, error: "Import database access is unavailable." });
+  return res.json({ available: true, mode: "direct-api-batches", batchSize: getBatchSize(), checkedAt: new Date().toISOString() });
 });
 
 router.get("/provider-capabilities", (_req, res) => {
@@ -51,16 +50,21 @@ router.post("/jobs", async (req, res) => {
   const { jobType, config, priority } = parsed.data;
   const configError = validateConfig(jobType, config);
   if (configError) return res.status(400).json({ error: configError });
-  const { data: workerRows, error: heartbeatError } = await db.from("import_worker_heartbeats").select("heartbeat_at").gte("heartbeat_at", new Date(Date.now() - 60_000).toISOString()).limit(1);
-  if (heartbeatError || !workerRows?.length) return res.status(503).json({ error: "The import worker is offline. Start the worker process before queueing imports." });
   const { data, error } = await db.from("import_jobs").insert({
     job_type: jobType, entity_type: entityFor(jobType), competition_id: config.competitionId || null,
-    season_id: config.seasonId || null, status: "queued", priority,
+    season_id: config.seasonId || null, status: "pending", priority,
     metadata: { config, selectedModules: config.modules || [], requestedBy: res.locals.adminUser?.id },
     created_by: res.locals.adminUser?.id || null,
   }).select("*").single();
   if (error) return res.status(503).json({ error: `Could not create import job: ${error.message}` });
-  res.status(202).json({ job: data, queued: true });
+  try {
+    const job = await executeImportBatch(data.id, getBatchSize());
+    res.status(201).json({ job, batchProcessed: Math.min(getBatchSize(), Number(job.total_records) || 0), hasMore: job.status === "running" });
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : "Import batch failed.";
+    const { data: failedJob } = await db.from("import_jobs").select("*").eq("id", data.id).maybeSingle();
+    res.status(502).json({ error: message, job: failedJob || data });
+  }
 });
 
 router.get("/jobs", async (req, res) => {
@@ -89,24 +93,8 @@ router.get("/jobs/:id/logs", async (req, res) => {
   res.json({ logs: data || [] });
 });
 
-router.post("/jobs/:id/start", async (req, res) => {
-  const db = dbOr503(res); if (!db) return;
-  const { data, error } = await db.from("import_jobs").update({ status: "queued", locked_by: null, lock_expires_at: null, completed_at: null, updated_at: new Date().toISOString() }).eq("id", req.params.id).in("status", ["pending", "failed"]).select("id,status").maybeSingle();
-  if (error) return res.status(503).json({ error: "Could not start import job." });
-  if (!data) return res.status(409).json({ error: "Only pending or failed jobs can be started." });
-  res.json({ job: data });
-});
-
-router.post("/jobs/:id/pause", async (req, res) => updateState(req, res, "running", "paused"));
-router.post("/jobs/:id/resume", async (req, res) => updateState(req, res, "paused", "queued"));
-router.post("/jobs/:id/cancel", async (req, res) => {
-  const db = dbOr503(res); if (!db) return;
-  const { data, error } = await db.from("import_jobs").update({ status: "cancelled", completed_at: new Date().toISOString(), current_operation: "cancelled", locked_by: null, lock_expires_at: null, updated_at: new Date().toISOString() }).eq("id", req.params.id).in("status", ["pending", "queued", "discovering", "running", "paused"]).select("id,status").maybeSingle();
-  if (error) return res.status(503).json({ error: "Could not cancel import job." });
-  if (!data) return res.status(409).json({ error: "This import job can no longer be cancelled." });
-  res.json({ job: data });
-});
-
+router.post("/jobs/:id/run", async (req, res) => runDirectBatch(req, res));
+router.post("/jobs/:id/start", async (req, res) => runDirectBatch(req, res));
 router.post("/jobs/:id/retry", async (req, res) => {
   const db = dbOr503(res); if (!db) return;
   const { data: failed, error: readError } = await db.from("import_job_items").select("id,error_code").eq("job_id", req.params.id).eq("status", "failed");
@@ -115,17 +103,26 @@ router.post("/jobs/:id/retry", async (req, res) => {
   if (!retryable.length) return res.status(409).json({ error: "There are no retryable failed records." });
   const { error: updateItemsError } = await db.from("import_job_items").update({ status: "pending", attempts: 0, completed_at: null, error_code: null, error_detail: null, updated_at: new Date().toISOString() }).in("id", retryable.map((item) => item.id));
   if (updateItemsError) return res.status(503).json({ error: "Could not reset failed records for retry." });
-  const { data, error } = await db.from("import_jobs").update({ status: "queued", total_records: retryable.length, processed_records: 0, successful_records: 0, failed_records: 0, skipped_records: 0, progress_percentage: 0, completed_at: null, error_summary: null, locked_by: null, lock_expires_at: null, current_operation: "retry queued", updated_at: new Date().toISOString() }).eq("id", req.params.id).select("id,status").single();
+  const { error } = await db.from("import_jobs").update({ status: "pending", completed_at: null, error_summary: null, locked_by: null, lock_expires_at: null, current_operation: "retry batch", updated_at: new Date().toISOString() }).eq("id", req.params.id);
   if (error) return res.status(503).json({ error: "Could not queue import retry." });
-  res.json({ job: data, retryItems: retryable.length });
+  return runDirectBatch(req, res);
 });
 
-async function updateState(req: Request, res: Response, from: string, to: string) {
+async function runDirectBatch(req: Request, res: Response) {
   const db = dbOr503(res); if (!db) return;
-  const { data, error } = await db.from("import_jobs").update({ status: to, locked_by: null, lock_expires_at: null, current_operation: to, updated_at: new Date().toISOString() }).eq("id", req.params.id).eq("status", from).select("id,status").maybeSingle();
-  if (error) return res.status(503).json({ error: `Could not ${to} import job.` });
-  if (!data) return res.status(409).json({ error: `Only ${from} import jobs can be ${to}.` });
-  res.json({ job: data });
+  try {
+    const job = await executeImportBatch(req.params.id, getBatchSize());
+    return res.json({ job, hasMore: job.status === "running" });
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : "Import batch failed.";
+    const isBusy = message.includes("already being processed");
+    return res.status(isBusy ? 409 : 502).json({ error: message });
+  }
+}
+
+function getBatchSize() {
+  const value = Number(process.env.IMPORT_BATCH_SIZE) || 1;
+  return Math.max(1, Math.min(5, Math.round(value)));
 }
 
 function entityFor(jobType: typeof jobTypes[number]) {
