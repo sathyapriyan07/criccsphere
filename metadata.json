@@ -1,0 +1,6 @@
+{
+  "name": "CricPulse — Live Cricket Scores, Commentary & Stats",
+  "description": "Independent cricket platform delivering live scores, ball-by-ball commentary, full scorecards, match graphs, series standings, player profiles, rankings, records, news, and videos.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
