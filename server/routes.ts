@@ -1,6 +1,8 @@
 import { Router, type Request, type Response } from "express";
 import { z } from "zod";
 import { apiCache } from "./cache.js";
+import { requireAdmin } from "./auth/admin.js";
+import { getSupabaseAdminClient } from "./database/supabase.js";
 import {
   fetchCricbuzz,
   getProviderStatus,
@@ -69,6 +71,152 @@ router.use((req, res, next) => {
     return;
   }
   next();
+});
+
+router.get("/admin/session", requireAdmin, (_req, res) => {
+  res.json({ authenticated: true, admin: res.locals.adminUser });
+});
+
+const ADMIN_RESOURCE_TABLES: Record<string, { table: string; orderBy: string; searchColumns: string[] }> = {
+  competitions: { table: "series", orderBy: "created_at", searchColumns: ["name", "short_name"] },
+  seasons: { table: "series_seasons", orderBy: "created_at", searchColumns: ["season_name", "status"] },
+  matches: { table: "matches", orderBy: "start_time", searchColumns: ["match_name", "match_status", "match_format"] },
+  players: { table: "players", orderBy: "created_at", searchColumns: ["name", "full_name"] },
+  teams: { table: "teams", orderBy: "created_at", searchColumns: ["name", "short_name"] },
+  venues: { table: "venues", orderBy: "created_at", searchColumns: ["name", "city"] },
+  statistics: { table: "player_statistics", orderBy: "updated_at", searchColumns: ["format", "source"] },
+  rankings: { table: "rankings", orderBy: "ranking_date", searchColumns: ["category", "format"] },
+  records: { table: "records", orderBy: "record_date", searchColumns: ["category", "record_type", "format"] },
+  "api-health": { table: "provider_endpoint_health", orderBy: "checked_at", searchColumns: ["provider", "endpoint", "status"] },
+  media: { table: "provider_raw_data", orderBy: "retrieved_at", searchColumns: ["entity_type", "external_id", "provider"] },
+  imports: { table: "import_jobs", orderBy: "created_at", searchColumns: ["job_type", "entity_type", "status"] },
+};
+
+async function countRows(table: string, filters?: (query: any) => any) {
+  const supabase = getSupabaseAdminClient();
+  if (!supabase) throw new Error("Supabase is not configured.");
+  let query = supabase.from(table).select("*", { count: "exact", head: true });
+  if (filters) query = filters(query);
+  const { count, error } = await query;
+  if (error) throw error;
+  return count || 0;
+}
+
+router.get("/admin/overview", requireAdmin, async (_req, res) => {
+  const supabase = getSupabaseAdminClient();
+  if (!supabase) return res.status(503).json({ error: "Database is not configured." });
+  try {
+    const [
+      competitions, seasons, matches, liveMatches, completedMatches, upcomingMatches,
+      players, teams, venues, innings, battingScorecards, bowlingScorecards, deliveries, playerMatchRows, failedImports,
+      recentImports, endpointHealth, lastSync,
+    ] = await Promise.all([
+      countRows("series"),
+      countRows("series_seasons"),
+      countRows("matches"),
+      countRows("matches", (query) => query.eq("match_status", "live")),
+      countRows("matches", (query) => query.eq("match_status", "completed")),
+      countRows("matches", (query) => query.eq("match_status", "upcoming")),
+      countRows("players"),
+      countRows("teams"),
+      countRows("venues"),
+      countRows("match_innings"),
+      countRows("batting_scorecards"),
+      countRows("bowling_scorecards"),
+      countRows("match_deliveries"),
+      countRows("player_match_statistics"),
+      countRows("import_jobs", (query) => query.in("status", ["failed", "completed_with_errors"])),
+      supabase.from("import_jobs").select("id,job_type,entity_type,status,total_records,processed_records,failed_records,created_at,completed_at,error_summary").order("created_at", { ascending: false }).limit(8),
+      supabase.from("provider_endpoint_health").select("provider,endpoint,status,http_status,duration_ms,error_code,checked_at").order("checked_at", { ascending: false }).limit(8),
+      supabase.from("matches").select("last_synced_at").not("last_synced_at", "is", null).order("last_synced_at", { ascending: false }).limit(1).maybeSingle(),
+    ]);
+    const jobsResult = recentImports as { data: unknown; error: unknown };
+    const healthResult = endpointHealth as { data: unknown; error: unknown };
+    const syncResult = lastSync as { data: { last_synced_at?: string } | null; error: unknown };
+    const firstError = [jobsResult.error, healthResult.error, syncResult.error].find(Boolean);
+    if (firstError) throw firstError;
+    res.json({
+      metrics: {
+        competitions, seasons, matches, liveMatches, completedMatches, upcomingMatches,
+        players, teams, venues, scorecards: battingScorecards + bowlingScorecards, deliveries, playerMatchRows,
+      },
+      failedImports,
+      recentImports: jobsResult.data || [],
+      providerHealth: healthResult.data || [],
+      database: { status: "operational", checkedAt: new Date().toISOString() },
+      lastSuccessfulSync: syncResult.data?.last_synced_at || null,
+      coverage: { competitions, seasons, matches, scorecards: battingScorecards + bowlingScorecards, deliveries, playerMatchRows },
+    });
+  } catch (error) {
+    console.error("Admin overview query failed:", error);
+    res.status(503).json({ error: "Dashboard metrics could not be loaded." });
+  }
+});
+
+router.get("/admin/resources/:resource", requireAdmin, async (req, res) => {
+  const supabase = getSupabaseAdminClient();
+  const config = ADMIN_RESOURCE_TABLES[req.params.resource];
+  if (!supabase) return res.status(503).json({ error: "Database is not configured." });
+  if (!config) return res.status(404).json({ error: "Admin resource was not found." });
+
+  const page = Math.max(1, Math.min(100_000, Number(req.query.page) || 1));
+  const pageSize = Math.max(1, Math.min(100, Number(req.query.pageSize) || 25));
+  const search = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 80) : "";
+  const from = (page - 1) * pageSize;
+  try {
+    let query = supabase.from(config.table).select("*", { count: "exact" });
+    if (search) {
+      const safeSearch = search.replace(/[,%()]/g, " ");
+      query = query.or(config.searchColumns.map((column) => `${column}.ilike.%${safeSearch}%`).join(","));
+    }
+    const { data, error, count } = await query.order(config.orderBy, { ascending: false, nullsFirst: false }).range(from, from + pageSize - 1);
+    if (error) throw error;
+    res.json({ rows: data || [], total: count || 0, page, pageSize });
+  } catch (error) {
+    console.error(`Admin resource query failed (${req.params.resource}):`, error);
+    res.status(503).json({ error: "This database section could not be loaded." });
+  }
+});
+
+router.get("/admin/administrators", requireAdmin, async (_req, res) => {
+  const supabase = getSupabaseAdminClient();
+  if (!supabase) return res.status(503).json({ error: "Database is not configured." });
+  try {
+    const [{ data: assignments, error: assignmentsError }, { data: authUsers, error: usersError }] = await Promise.all([
+      supabase.from("admin_users").select("user_id,role,created_at").order("created_at", { ascending: false }),
+      supabase.auth.admin.listUsers({ page: 1, perPage: 500 }),
+    ]);
+    if (assignmentsError || usersError) throw assignmentsError || usersError;
+    const byId = new Map(authUsers.users.map((user) => [user.id, user]));
+    res.json((assignments || []).map((assignment) => {
+      const user = byId.get(assignment.user_id);
+      const metadataName = user?.user_metadata?.full_name || user?.user_metadata?.name;
+      return {
+        id: assignment.user_id,
+        email: user?.email || "",
+        name: String(metadataName || user?.email?.split("@")[0] || "Administrator"),
+        role: assignment.role,
+        createdAt: assignment.created_at,
+        lastSignInAt: user?.last_sign_in_at || null,
+        active: !user?.banned_until || new Date(user.banned_until).getTime() <= Date.now(),
+      };
+    }));
+  } catch (error) {
+    console.error("Admin user list failed:", error);
+    res.status(503).json({ error: "Administrator records could not be loaded." });
+  }
+});
+
+router.get("/admin/health", requireAdmin, async (_req, res) => {
+  const supabase = getSupabaseAdminClient();
+  if (!supabase) return res.status(503).json({ databaseConfigured: false, status: "unavailable" });
+  try {
+    const { error } = await supabase.from("countries").select("id", { head: true, count: "exact" }).limit(1);
+    if (error) throw error;
+    res.json({ databaseConfigured: true, status: "operational", checkedAt: new Date().toISOString() });
+  } catch {
+    res.status(503).json({ databaseConfigured: true, status: "degraded", checkedAt: new Date().toISOString() });
+  }
 });
 
 const idSchema = z.string().regex(/^\d{1,12}$/, "Invalid numeric ID");

@@ -4,6 +4,10 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { PageShell } from "@/src/components/layout/AppShell";
 import { EmptyState, PageLoadingSkeleton } from "@/src/components/ui/Feedback";
 
+const AdminRouter = lazy(() =>
+  import("@/src/pages/admin/AdminRouter").then((module) => ({ default: module.AdminRouter }))
+);
+
 const HomePage = lazy(() =>
   import("@/src/pages/HomePage").then((m) => ({ default: m.HomePage }))
 );
@@ -69,9 +73,12 @@ export default function App() {
   return (
     <QueryClientProvider client={queryClient}>
       <BrowserRouter>
-        <PageShell>
-          <Suspense fallback={<PageLoadingSkeleton />}>
-            <Routes>
+        <Routes>
+          <Route path="/admin/*" element={<Suspense fallback={<div className="grid min-h-screen place-items-center bg-[#0b1626] text-slate-200">Loading admin…</div>}><AdminRouter /></Suspense>} />
+          <Route path="/*" element={
+            <PageShell>
+              <Suspense fallback={<PageLoadingSkeleton />}>
+                <Routes>
               <Route path="/" element={<HomePage />} />
 
               {/* Matches & Match Centre */}
@@ -135,9 +142,11 @@ export default function App() {
                   />
                 }
               />
-            </Routes>
-          </Suspense>
-        </PageShell>
+                </Routes>
+              </Suspense>
+            </PageShell>
+          } />
+        </Routes>
       </BrowserRouter>
     </QueryClientProvider>
   );
